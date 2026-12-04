@@ -29,11 +29,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{
+    InvalidateRect, MonitorFromRect, HMONITOR, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, OpenClipboard,
 };
@@ -47,7 +50,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetShellWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -77,6 +81,7 @@ use crate::wallpaper::{
     apply_wallpaper, scan_wallpaper_folder, ThumbCache, WallpaperScan, THUMB_BYTES, THUMB_H,
     THUMB_W,
 };
+use crate::wallpaper_transition::{start_circular_reveal, RevealOrigin};
 
 pub const WM_APP_TOGGLE: u32 = WM_APP + 1;
 pub const WM_APP_APPS_LOADED: u32 = WM_APP + 2;
@@ -477,6 +482,7 @@ struct AppState {
     results: Vec<SearchItem>,
     confirm: ConfirmationState,
     visible: bool,
+    prev_fg: HWND,
     opened_at: Instant,
     hotkey_registered: bool,
     d2d: D2dResources,
@@ -515,6 +521,35 @@ fn enable_native_dark_menus() {
             flush();
         }
     }
+}
+
+unsafe fn is_restorable_foreground(hwnd: HWND, self_hwnd: HWND) -> bool {
+    if hwnd == HWND::default() || hwnd == self_hwnd {
+        return false;
+    }
+    if !IsWindow(Some(hwnd)).as_bool()
+        || !IsWindowVisible(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+    {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        4,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+        return false;
+    }
+    MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != HMONITOR::default()
 }
 
 unsafe fn apply_dwm_style(hwnd: HWND, theme: ResolvedTheme) {
@@ -744,7 +779,17 @@ impl AppState {
         }
     }
 
+    fn capture_prev_fg(&mut self) {
+        if !self.visible {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg != self.hwnd {
+                self.prev_fg = fg;
+            }
+        }
+    }
+
     fn open_launcher(&mut self, initial_view: View) {
+        self.capture_prev_fg();
         self.view = initial_view;
         self.query.clear();
         self.cursor = 0;
@@ -779,8 +824,21 @@ impl AppState {
         self.wp.hovered_v = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_CAROUSEL_ANIM);
+            // Restore focus before hiding so Windows does not auto-activate an off-screen
+            // window on another workspace when hiding on an empty workspace.
+            if GetForegroundWindow() == self.hwnd {
+                let target = if is_restorable_foreground(self.prev_fg, self.hwnd) {
+                    self.prev_fg
+                } else {
+                    GetShellWindow()
+                };
+                if target != HWND::default() && target != self.hwnd {
+                    let _ = SetForegroundWindow(target);
+                }
+            }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.prev_fg = HWND::default();
         self.d2d.thumb_bitmaps.clear();
         self.thumbs.clear_memory();
     }
@@ -799,6 +857,7 @@ impl AppState {
             self.hide_launcher();
             let _ = run_external_wallpaper_command(&cmd);
         } else {
+            self.capture_prev_fg();
             self.start_wallpaper_session(from_search);
             if !self.visible {
                 self.visible = true;
@@ -883,8 +942,33 @@ impl AppState {
         }
         let idx = self.wp.virtual_idx.rem_euclid(count as i64) as usize;
         let path = scan.items[idx].path.clone();
+
+        let origin = {
+            let mut rc = RECT::default();
+            let got = unsafe { GetWindowRect(self.hwnd, &mut rc).is_ok() };
+            if got && rc.right > rc.left && rc.bottom > rc.top {
+                let scale = self.dpi_scale();
+                RevealOrigin {
+                    screen_x: (rc.left + rc.right) as f32 * 0.5,
+                    screen_y: rc.top as f32 + (18.0 + CAROUSEL_SLOT_H * 0.5) * scale,
+                }
+            } else {
+                RevealOrigin {
+                    screen_x: 0.0,
+                    screen_y: 0.0,
+                }
+            }
+        };
+
+        let use_transition = self.cfg.wallpaper_transition;
+        let duration_ms = self.cfg.wallpaper_transition_ms;
         self.hide_launcher();
-        let _ = apply_wallpaper(&path);
+
+        if use_transition {
+            start_circular_reveal(path, origin, duration_ms);
+        } else {
+            let _ = apply_wallpaper(&path);
+        }
     }
 
     fn carousel_visible_slots(&self, panel_w: f32, scale: f32) -> Vec<(i64, usize, D2D_RECT_F, f32)> {
@@ -2507,6 +2591,7 @@ pub fn run() -> Result<(), String> {
         results: Vec::new(),
         confirm: ConfirmationState::default(),
         visible: false,
+        prev_fg: HWND::default(),
         opened_at: Instant::now(),
         hotkey_registered: false,
         d2d,

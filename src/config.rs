@@ -350,6 +350,21 @@ pub fn build_launcher_manifest() -> ModuleManifest {
                         true,
                         Some("Show keyboard navigation hint below the wallpaper carousel."),
                     ),
+                    field_bool(
+                        "wallpaper_transition",
+                        "Circular Reveal Transition",
+                        true,
+                        Some("Animate wallpaper changes with a circular reveal expanding from the launcher."),
+                    ),
+                    field_number(
+                        "wallpaper_transition_ms",
+                        "Transition Duration (ms)",
+                        600.0,
+                        150.0,
+                        1500.0,
+                        50.0,
+                        Some("Duration of the circular reveal wallpaper transition in milliseconds."),
+                    ),
                 ],
             },
             FieldGroup {
@@ -387,6 +402,8 @@ pub struct LauncherConfig {
     pub wallpaper_dir: String,
     pub wallpaper_command: String,
     pub wallpaper_show_hint: bool,
+    pub wallpaper_transition: bool,
+    pub wallpaper_transition_ms: u32,
 }
 
 impl Default for LauncherConfig {
@@ -433,6 +450,10 @@ impl LauncherConfig {
             wallpaper_dir: get_text("wallpaper_dir", ""),
             wallpaper_command: get_text("wallpaper_command", ""),
             wallpaper_show_hint: get_bool("wallpaper_show_hint", true),
+            wallpaper_transition: get_bool("wallpaper_transition", true),
+            wallpaper_transition_ms: get_num("wallpaper_transition_ms", 600.0)
+                .round()
+                .clamp(150.0, 1500.0) as u32,
         }
     }
 
@@ -614,6 +635,11 @@ mod tests {
             FieldValue::Text("C:, D:".to_string()),
         );
         updates.insert("wallpaper_show_hint".to_string(), FieldValue::Bool(false));
+        updates.insert("wallpaper_transition".to_string(), FieldValue::Bool(false));
+        updates.insert(
+            "wallpaper_transition_ms".to_string(),
+            FieldValue::Number(450.0),
+        );
 
         let applied = LauncherConfig::apply_updates_at(&cfg_path, &manifest, updates).unwrap();
         assert_eq!(applied.hotkey, "ctrl+space");
@@ -625,6 +651,8 @@ mod tests {
         assert_eq!(applied.file_search_backend, "everything");
         assert_eq!(applied.file_search_drives, "C:, D:");
         assert!(!applied.wallpaper_show_hint);
+        assert!(!applied.wallpaper_transition);
+        assert_eq!(applied.wallpaper_transition_ms, 450);
 
         let reloaded = LauncherConfig::load_from_path(&cfg_path, &manifest);
         assert_eq!(reloaded, applied);

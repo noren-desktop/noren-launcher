@@ -9,6 +9,7 @@ mod nip;
 mod search;
 mod ui;
 mod wallpaper;
+mod wallpaper_transition;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
